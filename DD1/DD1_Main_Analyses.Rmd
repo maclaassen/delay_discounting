@@ -1,0 +1,333 @@
+---
+title: "Results Exp. 1"
+author: "Anonymous"
+date: "December 2026"
+output:
+  html_document:
+    toc: yes
+    toc_float: yes
+editor_options:
+  chunk_output_type: console
+---
+```{r set-options, echo=FALSE, cache=FALSE}
+options(width = 80)
+```
+```{r setup, include=FALSE, cache=FALSE}
+# working directory: the folder of this file
+if (interactive() && requireNamespace("rstudioapi", quietly = TRUE)) {
+  setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+}
+knitr::opts_chunk$set(message = FALSE)
+
+library(foreign)
+library(dplyr)
+library(janitor)
+library(psych)
+library(lme4)
+library(lmerTest)      # Satterthwaite df and p-values
+library(ggplot2)
+library(MuMIn)         # r.squaredGLMM
+library(Hmisc)         # correlation matrix
+library(cowplot)       # plot_grid (figure panels)
+library(emmeans)       # pairwise comparisons and slopes
+library(drygatebrewer)  # colour palettes (install with remotes::install_github("maclaassen/drygatebrewer"))
+
+emm_options(lmer.df = "satterthwaite", lmerTest.limit = 5000)
+
+# ---- tables -----------------------------------------------------------------------------------
+# make_table(step1, step2, name): coefficient table (b [95% profile CI] with stars, R2 of the fixed effects,
+# participant intercept variance, number of observations); also saved as tables/<name>.csv
+pretty_term <- function(x) {
+  x <- gsub("(Intercept)", "Intercept", x, fixed = TRUE)
+  x <- gsub("condition1(?=$|:)", "Relative income (Poorer vs. Richer)", x, perl = TRUE)
+  x <- gsub("logincomecent", "Absolute income", x, fixed = TRUE)
+  gsub(":", " × ", x, fixed = TRUE)
+}
+
+stars <- function(p) ifelse(p <= .01, "**", ifelse(p <= .05, "*", ""))   # ** p <= .01, * p <= .05
+
+fixef_cells <- function(m) {
+  ct <- summary(m)$coefficients
+  ci <- tryCatch(suppressMessages(confint.merMod(m, parm = "beta_", level = 0.95)),
+                 error = function(e) confint.merMod(m, parm = "beta_", level = 0.95, method = "Wald"))
+  setNames(sprintf("%.2f%s [%.2f, %.2f]", ct[, "Estimate"], stars(ct[, ncol(ct)]),
+                   ci[rownames(ct), 1], ci[rownames(ct), 2]), rownames(ct))
+}
+
+model_info <- function(m) {
+  vc <- as.data.frame(VarCorr(m))
+  c(sprintf("%.3f", MuMIn::r.squaredGLMM(m)[1, "R2m"]),
+    sprintf("%.2f (SD = %.2f)", vc$vcov[1], vc$sdcor[1]),
+    format(nobs(m)))
+}
+
+make_table <- function(step1, step2, name) {
+  c1 <- fixef_cells(step1); c2 <- fixef_cells(step2)
+  terms <- union(names(c1), names(c2))
+  out <- data.frame(Predictor = pretty_term(terms),
+                    "Step 1" = ifelse(terms %in% names(c1), c1[terms], ""),
+                    "Step 2" = ifelse(terms %in% names(c2), c2[terms], ""),
+                    check.names = FALSE, stringsAsFactors = FALSE)
+  info <- data.frame(Predictor = c("R² (fixed effects)", "Participant intercept variance", "Observations"),
+                     "Step 1" = model_info(step1), "Step 2" = model_info(step2),
+                     check.names = FALSE, stringsAsFactors = FALSE)
+  out <- rbind(out, info)
+  rownames(out) <- NULL
+  dir.create("tables", showWarnings = FALSE)
+  write.csv(out, file.path("tables", paste0(name, ".csv")), row.names = FALSE, fileEncoding = "UTF-8")
+  out
+}
+
+# cor_table(cor_data, labels, name): M, SD and lower-triangle Pearson r (** p <= .01, * p <= .05)
+cor_table <- function(cor_data, labels, name) {
+  rc <- Hmisc::rcorr(as.matrix(cor_data))
+  r <- rc$r; p <- rc$P; k <- ncol(r)
+  cell <- matrix("", k, k - 1)
+  for (i in 2:k) for (j in 1:(i - 1)) {
+    st <- ifelse(p[i, j] <= .01, "**", ifelse(p[i, j] <= .05, "*", ""))
+    cell[i, j] <- paste0(sub("^(-?)0\\.", "\\1.", sprintf("%.2f", r[i, j])), st)
+  }
+  colnames(cell) <- as.character(1:(k - 1))
+  out <- data.frame(Measure = paste0(1:k, ". ", labels),
+                    M  = sprintf("%.2f", colMeans(cor_data, na.rm = TRUE)),
+                    SD = sprintf("%.2f", apply(cor_data, 2, sd, na.rm = TRUE)),
+                    cell, check.names = FALSE, stringsAsFactors = FALSE)
+  dir.create("tables", showWarnings = FALSE)
+  write.csv(out, file.path("tables", paste0(name, ".csv")), row.names = FALSE, fileEncoding = "UTF-8")
+  out
+}
+```
+
+Analyses reported in the paper and in the Supplementary Materials (SOM).
+Discounting is ln *k*, standardised within reward type (money, food); absolute income is personal income
+(household income adjusted for household size), log10-transformed and mean-centred. Relative income is coded
+poorer = -0.5, richer = +0.5, so its coefficient is the difference richer minus poorer.
+
+## Preparing data
+```{r}
+data <- read.spss("DD1_MIN.sav", to.data.frame = TRUE)
+
+DD1W <- data %>%
+  filter(filter_MAD == "Selected") %>%            # remove income outliers (MAD)
+  dplyr::select(!c(outliers, filter_MAD, filter)) %>%
+  clean_names() %>%
+  mutate(logincomecent = as.numeric(scale(logincome, scale = FALSE)),  # logincome = log10(personal income)
+         gender = as.character(gender),
+         gender = as.factor(recode(gender, "male" = "male", "female" = "female", .missing = "other")))
+
+DD1W$condition <- as.factor(DD1W$condition)
+contrasts(DD1W$condition) <- ifelse(levels(DD1W$condition) == "poor", -0.5, 0.5)   # poor = -0.5, rich = +0.5
+save(file = "DD1W.RData", DD1W)
+```
+
+### Long format
+```{r}
+DR1 <- reshape(DD1W, idvar = "subject",
+               varying = list(c("ln_dd_small", "ln_dd_medium", "ln_dd_large", "ln_fd_small", "ln_fd_medium", "ln_fd_large"),
+                              c("dd_small_k", "dd_medium_k", "dd_large_k", "fd_small_k", "fd_medium_k", "fd_large_k")),
+               v.names = c("score_ln", "score_k"), timevar = "type",
+               times = c("moneysmall", "moneymedium", "moneylarge", "foodsmall", "foodmedium", "foodlarge"),
+               direction = "long")
+
+DD1L <- DR1 %>%
+  mutate(size = sub("^(money|food)", "", type),
+         type = ifelse(grepl("^money", type), "money", "food")) %>%
+  # ln k standardised within reward type (score_ln_cent)
+  group_by(type) %>% mutate(score_ln_cent = as.numeric(scale(score_ln))) %>% ungroup() %>%
+  mutate(logincomecent = as.numeric(scale(logincome, scale = FALSE)),
+         hunger = recode(hunger, "Not at all hungry  1" = 1, "2" = 2, "3" = 3, "4" = 4, "5" = 5, "6" = 6, "Very hungry  7" = 7),
+         hungercent = as.numeric(scale(hunger, scale = FALSE)),
+         BMI_cent = as.numeric(scale(bmi, scale = FALSE)),
+         type_c = ifelse(type == "money", -0.5, 0.5),           # reward type: money = -0.5, food = +0.5
+         order_c = ifelse(order == "MF", -0.5, 0.5),            # order: money first = -0.5, food first = +0.5
+         size_dev = factor(size, levels = c("small", "medium", "large")),
+         conditionG = factor(ifelse(condition == "rich", "Richer", "Poorer"), levels = c("Poorer", "Richer")))
+
+# reward size contrasts (levels in the order small, medium, large)
+contrasts(DD1L$size_dev) <- cbind("Medium(-) vs. Large(+)" = c(0, -0.5, 0.5), "Small(+) vs. Other" = c(0.5, -0.25, -0.25))
+DD1L$condition <- as.factor(DD1L$condition)
+contrasts(DD1L$condition) <- ifelse(levels(DD1L$condition) == "poor", -0.5, 0.5)
+
+save(file = "DD1L.RData", DD1L)
+```
+
+## Descriptives (Table 1)
+```{r}
+DD1W %>% dplyr::count(gender) %>% mutate(percent = 100 * n / sum(n))
+DD1W %>% dplyr::select(age, bmi, income, income_contr) %>% psych::describe(quant = c(.25, .75))
+```
+
+## Manipulation check
+```{r}
+# one score per participant, so linear regression (no repeated measures); relative income coded poor = -0.5, rich = +0.5
+mcheck1 <- lm(relative_depr ~ condition, data = DD1W)                    # condition
+summary(mcheck1)
+confint(mcheck1, level = 0.95)
+mcheck2 <- lm(relative_depr ~ condition * logincomecent, data = DD1W)    # condition x absolute income
+summary(mcheck2)
+confint(mcheck2, level = 0.95)
+mcheck3 <- lm(relative_depr ~ logincomecent, data = DD1W)                # absolute income only
+summary(mcheck3)
+confint(mcheck3, level = 0.95)
+```
+
+## Main analyses
+```{r}
+main1 <- lmer(score_ln_cent ~ condition + logincomecent + (1 | subject), DD1L, REML = FALSE)
+main2 <- lmer(score_ln_cent ~ condition * logincomecent + (1 | subject), DD1L, REML = FALSE)
+summary(main1)
+summary(main2)
+```
+
+### Table S1 (SOM): coefficients of the mixed-effects models
+```{r}
+table_dd1_main <- make_table(main1, main2, "table_dd1_main")
+knitr::kable(table_dd1_main)
+```
+
+### F-tests (Table 2) and comparisons at -1 SD and +1 SD
+`anova()` gives Type III F-tests with Satterthwaite df (lmerTest). Exp. 1 has two conditions, so each F equals the squared
+t-test of the coefficient in Table S1. The comparisons at -1 SD and +1 SD of absolute income are the differences between the
+two conditions; there is one comparison per income level, so no adjustment is needed (in Exp. 2 and 3, p-values and CIs are
+Bonferroni-adjusted within the three comparisons).
+```{r}
+anova(main1)   # Table 2, step 1
+anova(main2)   # Table 2, step 2
+
+sd_inc <- sd(DD1L$logincomecent)
+ph_means <- emmeans(main2, revpairwise ~ condition | logincomecent, at = list(logincomecent = c(-sd_inc, sd_inc)))
+summary(ph_means$contrasts, adjust = "none")
+confint(ph_means$contrasts, adjust = "none")
+```
+
+### Figure 2 (paper): model estimates and post hoc comparisons
+(A) Model-estimated discounting per relative income condition across absolute income, from the full model
+(`main2`, collapsed over reward type and size). (B) Pairwise differences between conditions at -1 SD and +1 SD of absolute income with 95% CIs;
+filled points have p < .05.
+```{r, fig.width = 11, fig.height = 5}
+pal_dd <- drygate_palette("Drygate")[c(1, 4, 6)]   # drygatebrewer "Drygate": teal, red, purple
+cond_cols <- c(Poorer = pal_dd[1], Similar = pal_dd[2], Control = pal_dd[2], Richer = pal_dd[3])
+plot_dd_model <- function(model, data) {
+  labs_c <- setNames(levels(data$conditionG), levels(data$condition))   # e.g. poor -> Poorer
+  sdi <- sd(data$logincomecent)
+  grid <- seq(min(data$logincomecent), max(data$logincomecent), length.out = 60)
+  pr <- as.data.frame(emmeans(model, ~ condition | logincomecent, at = list(logincomecent = grid)))
+  pr$cond <- factor(labs_c[as.character(pr$condition)], levels = labs_c)
+  th <- theme_bw(base_size = 13) + theme(panel.grid.minor = element_blank(), legend.key.width = unit(1, "cm"))
+  pA <- ggplot(pr, aes(logincomecent, emmean, linetype = cond, fill = cond)) +
+    geom_ribbon(aes(ymin = emmean - SE, ymax = emmean + SE), alpha = 0.3) +   # bands: ±1 SE
+    geom_line(linewidth = 1) +
+    scale_fill_manual(values = cond_cols) +
+    labs(x = expression("Absolute income (centred " * log[10] * ")"),
+         y = expression("Discounting (standardised ln " * italic(k) * ")"),
+         linetype = "Relative income", fill = "Relative income") +
+    th + theme(legend.position = "bottom")
+  ph <- emmeans(model, revpairwise ~ condition | logincomecent, at = list(logincomecent = c(-sdi, sdi)))
+  ci <- as.data.frame(confint(ph$contrasts, adjust = "none"))
+  ci$p_adj <- as.data.frame(summary(ph$contrasts, adjust = "none"))$p.value   # one comparison per income level
+  relabel <- function(x) { for (k in names(labs_c)) x <- gsub(paste0("\\b", k, "\\b"), labs_c[[k]], x); gsub(" - ", " minus ", x) }
+  ci$contrast <- relabel(as.character(ci$contrast))
+  ci$contrast <- factor(ci$contrast, levels = rev(unique(ci$contrast)))
+  ci$income <- factor(ifelse(ci$logincomecent < 0, "Lower absolute income (-1 SD)", "Higher absolute income (+1 SD)"),
+                      levels = c("Lower absolute income (-1 SD)", "Higher absolute income (+1 SD)"))
+  ci$sig <- ci$p_adj < .05
+  pB <- ggplot(ci, aes(estimate, contrast)) +
+    geom_vline(xintercept = 0, colour = "grey50") +
+    geom_errorbarh(aes(xmin = lower.CL, xmax = upper.CL), height = 0.15) +
+    geom_point(aes(shape = sig), size = 3, fill = "white") +
+    scale_shape_manual(values = c(`FALSE` = 21, `TRUE` = 16), guide = "none") +
+    facet_wrap(~ income, ncol = 1) +
+    labs(x = expression("Difference in discounting (standardised ln " * italic(k) * ")"), y = NULL) + th
+  cowplot::plot_grid(pA, pB, labels = c("A", "B"), rel_widths = c(1.15, 1))
+}
+plot_model <- plot_dd_model(main2, DD1L)
+plot_model
+ggsave(plot_model, file = "plot_model_posthoc.png", width = 11, height = 5, bg = "white")
+```
+
+## Supplementary analyses
+### Balance check (Table S2)
+```{r}
+DD1W$gender <- as.factor(DD1W$gender)
+balance_model <- manova(cbind(income_contr, education, bmi, hunger, age) ~ condition, data = DD1W)
+summary.aov(balance_model)
+
+# gender: chi-square test with simulated p-value (some expected counts < 5)
+set.seed(123)
+gender_tab <- table(DD1W$condition, tolower(as.character(DD1W$gender)))
+gender_chi <- chisq.test(gender_tab, simulate.p.value = TRUE, B = 10000)
+gender_chi
+
+fmt_msd <- function(x) sprintf("%.2f (%.2f)", mean(x, na.rm = TRUE), sd(x, na.rm = TRUE))
+bal_vars <- c("Personal income" = "income_contr", "Education" = "education", "BMI" = "bmi", "Hunger" = "hunger", "Age" = "age")
+conds <- levels(factor(DD1W$condition))
+bal_tab <- t(sapply(bal_vars, function(v) sapply(conds, function(l) fmt_msd(as.numeric(DD1W[[v]][DD1W$condition == l])))))
+p_aov <- sapply(summary.aov(balance_model)[seq_along(bal_vars)], function(a) a[1, "Pr(>F)"])
+gender_pct <- sapply(conds, function(l) {
+  g <- tolower(as.character(DD1W$gender[DD1W$condition == l]))
+  sprintf("%.0f / %.0f / %.0f", 100 * mean(g == "female"), 100 * mean(g == "male"), 100 * mean(g == "other"))
+})
+table_dd1_balance <- data.frame(Measure = c(names(bal_vars), "Gender (% female / male / other)"), rbind(bal_tab, gender_pct),
+                                p = c(sprintf("%.3f", p_aov), sprintf("%.3f", gender_chi$p.value)),
+                                check.names = FALSE, row.names = NULL)
+dir.create("tables", showWarnings = FALSE)
+write.csv(table_dd1_balance, "tables/table_dd1_balance.csv", row.names = FALSE, fileEncoding = "UTF-8")
+knitr::kable(table_dd1_balance)
+```
+
+### Correlations (Table S3)
+Discounting as ln of the geometric mean of *k* across reward sizes.
+```{r}
+cor_data <- DD1W %>%
+  dplyr::select(ln_dd_overall, ln_fd_overall, income_contr, education, age, bmi, hunger, relative_depr) %>%
+  mutate(across(everything(), as.numeric))
+table_dd1_correlations <- cor_table(cor_data, labels = c("Money discounting (ln k)", "Food discounting (ln k)", "Personal income",
+                                                         "Education", "Age", "BMI", "Hunger", "Relative deprivation"),
+                                    name = "table_dd1_correlations")
+knitr::kable(table_dd1_correlations)
+```
+
+## Robustness checks
+BMI (unbalanced across conditions) and hunger (correlated with food discounting) are the covariates of robustness check 1, which tests whether the relative x absolute income
+interaction still holds when adjusting for them. Robustness checks 2-4 test whether the interaction is moderated
+by reward type, reward size or questionnaire order (significant three-way interaction); only if a three-way
+interaction were significant would we examine how the interaction differs across its levels. None was significant.
+
+### 1. Covariates
+```{r}
+rc1_2 <- lmer(score_ln_cent ~ condition * logincomecent + BMI_cent + hungercent + (1 | subject), DD1L, REML = FALSE)
+
+# pairwise comparisons, adjusted for the covariates
+ph_rc1 <- emmeans(rc1_2, revpairwise ~ condition | logincomecent, at = list(logincomecent = c(-sd_inc, sd_inc)))
+summary(ph_rc1$contrasts, adjust = "none")
+confint(ph_rc1$contrasts, adjust = "none")
+```
+
+### 2. Reward type
+```{r}
+rc2 <- lmer(score_ln_cent ~ condition * logincomecent * type_c + (1 | subject), DD1L, REML = FALSE)
+```
+
+### 3. Reward size
+```{r}
+rc3 <- lmer(score_ln_cent ~ condition * logincomecent * size_dev + (1 | subject), DD1L, REML = FALSE)
+```
+
+### 4. Questionnaire order
+```{r}
+rc4 <- lmer(score_ln_cent ~ condition * logincomecent * order_c + (1 | subject), DD1L, REML = FALSE)
+```
+
+### Summary (Table S10)
+```{r}
+# F-test (Type III, Satterthwaite df) of the relative x absolute income interaction in the main model and with covariates (1),
+# and of its three-way interaction with reward type (2), reward size (3) and questionnaire order (4)
+rob_dd1 <- rbind("Main model" = anova(main2)["condition:logincomecent", ],
+                 "1. Covariates" = anova(rc1_2)["condition:logincomecent", ],
+                 "2. Reward type" = anova(rc2)["condition:logincomecent:type_c", ],
+                 "3. Reward size" = anova(rc3)["condition:logincomecent:size_dev", ],
+                 "4. Order" = anova(rc4)["condition:logincomecent:order_c", ])
+write.csv(rob_dd1, "tables/table_dd1_robustness_anova.csv", fileEncoding = "UTF-8")
+rob_dd1
+```
+
