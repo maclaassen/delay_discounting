@@ -30,7 +30,7 @@ Scoring_sheets/
 
 ## How to reproduce the results
 
-1. Install R (version 4.5 was used) and the packages listed below.
+1. Install R and the packages listed below.
 2. Knit `DD1/DD1_Main_Analyses.Rmd`, then `DD2/DD2_Main_Analyses.Rmd`, then `DD3/DD3_Main_Analyses.Rmd`. Keep the folder structure: the meta-analysis at the end of the Exp. 3 file reads the long data sets that the Exp. 1 and Exp. 2 files save (`DD1/DD1L.RData`, `DD2/DD2L.RData`).
 3. Each file writes its output to its own folder: the knitted `.html` file, the tables (`tables/*.csv`), the figures (`plot_model_posthoc.png`; for Exp. 3 also `forest_meta.png`) and the wide and long data sets (`DDxW.RData`, `DDxL.RData`).
 
